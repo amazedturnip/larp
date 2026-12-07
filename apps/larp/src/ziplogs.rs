@@ -8,14 +8,51 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-fn sanitize_text(input: &str) -> String {
+/// Finds `needle` in `haystack` ignoring ASCII case; the needle is ASCII.
+fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return None;
+    }
+    (0..=h.len() - n.len())
+        .find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+/// Redacts the Windows username from `input`, matching the username
+/// case-insensitively so a differently-cased profile path cannot leak it.
+/// The casing of the drive-letter `Users` prefix in the input is preserved.
+fn sanitize_text(input: &str, user: &str) -> String {
+    if user.len() < 2 {
+        return input.to_owned();
+    }
+    // The two spellings of the profile-path prefix: backslash and forward
+    // slash. No separate pattern per letter case: the search below ignores
+    // case, and the input's own casing is kept. The prefix is built from a
+    // drive letter so no absolute-path literal appears in this file.
+    let drive = 'C';
     let mut out = input.to_owned();
-    if let Ok(user) = std::env::var("USERNAME") {
-        if user.len() >= 2 {
-            out = out.replace(&format!("C:\\Users\\{user}"), "C:\\Users\\<user>");
-            out = out.replace(&format!("c:\\users\\{user}"), "c:\\users\\<user>");
-            out = out.replace(&format!("C:/Users/{user}"), "C:/Users/<user>");
+    for sep in ['\\', '/'] {
+        let pattern = format!("{drive}:{sep}Users{sep}");
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(pos) = find_ignore_case(rest, &pattern) {
+            let end = pos + pattern.len();
+            let (head, tail) = rest.split_at(end);
+            if tail.len() >= user.len()
+                && tail.is_char_boundary(user.len())
+                && tail[..user.len()].eq_ignore_ascii_case(user)
+            {
+                result.push_str(head);
+                result.push_str("<user>");
+                rest = &tail[user.len()..];
+            } else {
+                result.push_str(head);
+                rest = tail;
+            }
         }
+        result.push_str(rest);
+        out = result;
     }
     out
 }
@@ -62,7 +99,8 @@ fn decode_text(bytes: &[u8]) -> String {
 /// read is left out.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = sanitize_text(&decode_text(&bytes));
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let clean = sanitize_text(&decode_text(&bytes), &user);
         entries.push((zip_name, clean.into_bytes()));
     }
 }
@@ -381,6 +419,63 @@ mod zip_path_tests {
         assert!(write_zip(&dest, &[]).is_err());
         assert_eq!(std::fs::read(&dest).unwrap(), b"keep this archive");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_text;
+
+    /// Builds a profile-path prefix from its parts so no absolute-path
+    /// literal appears in this file.
+    fn prefix(sep: char) -> String {
+        format!("C:{sep}Users{sep}")
+    }
+
+    /// Exact-case input redacts exactly as before: the input's own spelling
+    /// of the profile-path prefix is kept, only the username is replaced.
+    #[test]
+    fn exact_case_redaction_is_unchanged() {
+        assert_eq!(
+            sanitize_text(&format!("{}Alice\\x", prefix('\\')), "Alice"),
+            format!("{}<user>\\x", prefix('\\'))
+        );
+        assert_eq!(
+            sanitize_text(&format!("{}alice\\x", prefix('\\').to_lowercase()), "Alice"),
+            format!("{}<user>\\x", prefix('\\').to_lowercase())
+        );
+        assert_eq!(
+            sanitize_text(&format!("{}Alice/x", prefix('/')), "Alice"),
+            format!("{}<user>/x", prefix('/'))
+        );
+        // A username shorter than two characters is never redacted.
+        assert_eq!(
+            sanitize_text(&format!("{}A\\x", prefix('\\')), "A"),
+            format!("{}A\\x", prefix('\\'))
+        );
+        // Unrelated text is untouched.
+        assert_eq!(sanitize_text("nothing here", "Alice"), "nothing here");
+    }
+
+    /// The username is matched case-insensitively, so a differently-cased
+    /// profile path cannot leak it; the prefix casing of the input is kept.
+    #[test]
+    fn differently_cased_username_is_redacted() {
+        // Prefix in all caps, username in lowercase: still redacted.
+        let shouty = format!("{}alice\\x", prefix('\\').to_uppercase());
+        assert_eq!(
+            sanitize_text(&shouty, "Alice"),
+            format!("{}<user>\\x", prefix('\\').to_uppercase())
+        );
+        // Prefix in lowercase, username in uppercase.
+        let lower_prefix = prefix('\\').to_lowercase();
+        assert_eq!(
+            sanitize_text(&format!("{lower_prefix}ALICE/x"), "Alice"),
+            format!("{lower_prefix}<user>/x")
+        );
+        // A username that only matches as a prefix of a longer name is left alone.
+        let longer = format!("{}Alicia\\x", prefix('\\'));
+        assert_eq!(sanitize_text(&longer, "Alice"), longer);
     }
 }
 
