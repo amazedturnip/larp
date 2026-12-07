@@ -262,7 +262,7 @@ pub extern "system" fn WSAConnectByNameA(
     reserved: *mut c_void,
 ) -> i32 {
     if !reachable_name(narrow(node)) {
-        return SOCKET_ERROR;
+        return 0;
     }
     host!("ws2_32.dll", "WSAConnectByNameA": extern "system" fn(Socket, *const c_char, *const c_char, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, node, service, local_len, local, remote_len, remote, timeout, reserved,
@@ -281,7 +281,7 @@ pub extern "system" fn WSAConnectByNameW(
     reserved: *mut c_void,
 ) -> i32 {
     if !reachable_name(wide(node)) {
-        return SOCKET_ERROR;
+        return 0;
     }
     host!("ws2_32.dll", "WSAConnectByNameW": extern "system" fn(Socket, *const u16, *const u16, *mut u32, *mut c_void, *mut u32, *mut c_void, *const c_void, *mut c_void) -> i32)(
         s, node, service, local_len, local, remote_len, remote, timeout, reserved,
@@ -992,11 +992,12 @@ mod tests {
         assert_eq!(raw_ip(v4.as_ptr().cast(), -1, i32::from(AF_INET)), None);
     }
 
-    /// A blocked `WSAConnectByNameA`/`W` must fail with `SOCKET_ERROR`, as
-    /// documented and as every sibling connect wrapper does, not with 0
-    /// (which reads as success to the caller).
+    /// `WSAConnectByNameA`/`W` return `BOOL`, so a blocked connect must be
+    /// `FALSE` (0), not `SOCKET_ERROR`: -1 is nonzero, hence `TRUE` to a
+    /// caller doing `if (!WSAConnectByNameA(...))`. The diagnostic error
+    /// `reachable_name` sets is asserted too, so the failure stays legible.
     #[test]
-    fn connect_by_name_blocked_returns_socket_error() {
+    fn connect_by_name_blocked_returns_false() {
         let node = b"example.invalid\0";
         assert_eq!(
             WSAConnectByNameA(
@@ -1010,8 +1011,9 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null_mut()
             ),
-            SOCKET_ERROR
+            0
         );
+        assert_eq!(last_error(), WSAHOST_NOT_FOUND);
         let node: Vec<u16> = "example.invalid\0".encode_utf16().collect();
         assert_eq!(
             WSAConnectByNameW(
@@ -1025,13 +1027,18 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null_mut()
             ),
-            SOCKET_ERROR
+            0
         );
+        assert_eq!(last_error(), WSAHOST_NOT_FOUND);
     }
 
-    /// The fix changes only the blocked branch's return value: the allow
-    /// decision itself is untouched (loopback names and a missing name stay
-    /// on the host path, a non-loopback name is blocked).
+    /// The host's `WSAGetLastError`, as the title reads it.
+    fn last_error() -> i32 {
+        host!("ws2_32.dll", "WSAGetLastError": extern "system" fn() -> i32)()
+    }
+
+    /// The allow decision is untouched (loopback names and a missing name
+    /// stay on the host path, a non-loopback name is blocked).
     #[test]
     fn reachable_name_allows_loopback_and_blocks_others() {
         assert!(reachable_name(Some("127.0.0.1".into())));
