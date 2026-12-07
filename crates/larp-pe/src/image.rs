@@ -167,7 +167,7 @@ impl ImageInfo {
         };
         let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
         let exports = parse_exports(&file)?;
-        let tls = parse_tls(&file, data, opt.image_base())?;
+        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -359,6 +359,7 @@ fn parse_tls(
     file: &PeFile64<'_>,
     data: &[u8],
     image_base: u64,
+    size_of_image: u32,
 ) -> Result<Option<TlsInfo>, PeError> {
     let Some(dd) = file.data_directory(pe::IMAGE_DIRECTORY_ENTRY_TLS) else {
         return Ok(None);
@@ -385,7 +386,16 @@ fn parse_tls(
             if va == 0 {
                 break;
             }
-            callback_rvas.push(va_to_rva(va, image_base)?);
+            // The callback RVA must point inside the image, not merely be
+            // representable: a VA past `size_of_image` would otherwise be
+            // accepted and later dereferenced as if it were code.
+            let rva = va_to_rva(va, image_base)?;
+            if rva >= size_of_image {
+                return Err(PeError::Malformed(format!(
+                    "TLS callback at VA {va:#x} (RVA {rva:#x}) is outside the image"
+                )));
+            }
+            callback_rvas.push(rva);
         }
     }
     Ok(Some(TlsInfo {
@@ -399,4 +409,100 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
     va.checked_sub(image_base)
         .and_then(|rva| u32::try_from(rva).ok())
         .ok_or_else(|| PeError::Malformed(format!("VA 0x{va:x} is outside the image")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IMAGE_BASE: u64 = 0x140_000_000;
+    const SIZE_OF_IMAGE: u32 = 0x2000;
+    const SECTIONS_RVA: u32 = 0x1000;
+    const SECTIONS_OFFSET: usize = 0x800;
+    const TLS_DIR_RVA: u32 = 0x1000;
+    const CALLBACKS_RVA: u32 = 0x1100;
+
+    /// Minimal PE32+ image with a TLS directory at `TLS_DIR_RVA` whose
+    /// callback array (at `CALLBACKS_RVA`) holds `callback_vas`, terminated
+    /// by a zero slot.
+    fn craft_image(callback_vas: &[u64]) -> Vec<u8> {
+        let mut data = vec![0u8; SECTIONS_OFFSET + 0x200];
+
+        // DOS header: 'MZ' + e_lfanew -> 0x80.
+        data[0] = b'M';
+        data[1] = b'Z';
+        data[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+        // NT signature + IMAGE_FILE_HEADER.
+        let nt = 0x80;
+        data[nt..nt + 4].copy_from_slice(b"PE\0\0");
+        let fh = nt + 4;
+        data[fh..fh + 2].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        data[fh + 2..fh + 4].copy_from_slice(&1u16.to_le_bytes()); // sections
+        // 112-byte optional header prefix + 16 data directories * 8 bytes.
+        data[fh + 16..fh + 18].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
+        data[fh + 18..fh + 20].copy_from_slice(&0x22u16.to_le_bytes()); // EXECUTABLE|LARGE_ADDRESS_AWARE
+
+        // IMAGE_OPTIONAL_HEADER64.
+        let opt = fh + 20;
+        data[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes()); // magic PE32+
+        data[opt + 16..opt + 20].copy_from_slice(&SECTIONS_RVA.to_le_bytes()); // entry point
+        data[opt + 24..opt + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+        data[opt + 56..opt + 60].copy_from_slice(&SIZE_OF_IMAGE.to_le_bytes());
+        data[opt + 60..opt + 64].copy_from_slice(&0x1000u32.to_le_bytes()); // SizeOfHeaders
+        data[opt + 84..opt + 88].copy_from_slice(&(SECTIONS_OFFSET as u32).to_le_bytes());
+        data[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+        // TLS data directory (index 9).
+        let tls_dir = opt + 112 + 9 * 8;
+        data[tls_dir..tls_dir + 4].copy_from_slice(&TLS_DIR_RVA.to_le_bytes());
+        data[tls_dir + 4..tls_dir + 8].copy_from_slice(&24u32.to_le_bytes());
+
+        // One section covering [SECTIONS_RVA, SECTIONS_RVA + 0x1000).
+        let sec = nt + 4 + 20 + 240;
+        data[sec..sec + 8].copy_from_slice(b".tls\0\0\0\0");
+        data[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
+        data[sec + 12..sec + 16].copy_from_slice(&SECTIONS_RVA.to_le_bytes()); // VirtualAddress
+        data[sec + 16..sec + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
+        data[sec + 20..sec + 24].copy_from_slice(&(SECTIONS_OFFSET as u32).to_le_bytes());
+        data[sec + 36..sec + 40].copy_from_slice(&0x3000_0040u32.to_le_bytes()); // CNT_INITIALIZED_DATA|MEM_READ
+
+        // IMAGE_TLS_DIRECTORY64: StartAddressOfRawData, EndAddressOfRawData,
+        // AddressOfIndex, AddressOfCallBacks.
+        let tls = SECTIONS_OFFSET + usize::try_from(TLS_DIR_RVA - SECTIONS_RVA).unwrap();
+        let callbacks_va = IMAGE_BASE + u64::from(CALLBACKS_RVA);
+        data[tls + 24..tls + 32].copy_from_slice(&callbacks_va.to_le_bytes());
+
+        // Callback array: the given VAs followed by a terminating zero slot.
+        let array = SECTIONS_OFFSET + usize::try_from(CALLBACKS_RVA - SECTIONS_RVA).unwrap();
+        for (i, va) in callback_vas.iter().enumerate() {
+            data[array + i * 8..array + i * 8 + 8].copy_from_slice(&va.to_le_bytes());
+        }
+
+        data
+    }
+
+    #[test]
+    fn tls_callback_inside_image_is_accepted() {
+        let callback_rva = 0x1234;
+        let va = IMAGE_BASE + u64::from(callback_rva);
+        let info = ImageInfo::parse(&craft_image(&[va])).expect("valid in-image TLS callback");
+        let tls = info.tls.expect("TLS directory present");
+        assert_eq!(tls.callback_rvas, vec![callback_rva]);
+    }
+
+    #[test]
+    fn tls_callback_past_size_of_image_is_rejected() {
+        // Past `size_of_image` but still representable as an RVA, so only the
+        // new bound check can reject it.
+        let va = IMAGE_BASE + 0x7FFF_FFF0;
+        let err = ImageInfo::parse(&craft_image(&[va]))
+            .expect_err("callback VA past size_of_image must be rejected");
+        match err {
+            PeError::Malformed(msg) => {
+                assert!(msg.contains("TLS callback"), "unexpected message: {msg}");
+            }
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
 }
