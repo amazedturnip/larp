@@ -22,6 +22,13 @@ fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
 /// Redacts the Windows username from `input`, matching the username
 /// case-insensitively so a differently-cased profile path cannot leak it.
 /// The casing of the drive-letter `Users` prefix in the input is preserved.
+///
+/// The username is only redacted when it forms a whole path component:
+/// end-of-input or a `\` or `/` must follow the matched username, so a
+/// longer profile name such as `Alice2` is left untouched. Case folding
+/// is ASCII-only (`eq_ignore_ascii_case`): Windows profile names with
+/// non-ASCII characters are not folded, so a differently-cased non-ASCII
+/// spelling is not redacted.
 fn sanitize_text(input: &str, user: &str) -> String {
     if user.len() < 2 {
         return input.to_owned();
@@ -39,9 +46,14 @@ fn sanitize_text(input: &str, user: &str) -> String {
         while let Some(pos) = find_ignore_case(rest, &pattern) {
             let end = pos + pattern.len();
             let (head, tail) = rest.split_at(end);
+            // Require a path-component boundary after the username: only
+            // end-of-input or a `\` or `/` may follow, so a longer profile
+            // name is not partially rewritten.
             if tail.len() >= user.len()
                 && tail.is_char_boundary(user.len())
                 && tail[..user.len()].eq_ignore_ascii_case(user)
+                && (tail.len() == user.len()
+                    || matches!(tail.as_bytes()[user.len()], b'\\' | b'/'))
             {
                 result.push_str(head);
                 result.push_str("<user>");
@@ -476,6 +488,41 @@ mod sanitize_tests {
         // A username that only matches as a prefix of a longer name is left alone.
         let longer = format!("{}Alicia\\x", prefix('\\'));
         assert_eq!(sanitize_text(&longer, "Alice"), longer);
+    }
+
+    /// A username that is a prefix of a longer profile name must not be
+    /// partially rewritten: the match requires a path-component boundary.
+    #[test]
+    fn redacts_only_whole_path_components() {
+        // Alice2 is a different profile; not rewritten to <user>2.
+        for sep in ['\\', '/'] {
+            let p = prefix(sep);
+            let input = format!("{p}Alice2{x}", x = 'x');
+            assert_eq!(sanitize_text(&input, "Alice"), input);
+            // Same, with the username differently cased.
+            let shouty = format!("{}ALICE2/x", p.to_uppercase());
+            assert_eq!(sanitize_text(&shouty, "Alice"), shouty);
+        }
+        // End-of-input after the username is a valid boundary.
+        assert_eq!(
+            sanitize_text(&format!("{}Alice", prefix('\\')), "Alice"),
+            format!("{}<user>", prefix('\\'))
+        );
+    }
+
+    /// Pins the documented ASCII-only case-folding guarantee: a non-ASCII
+    /// username with a differently-cased spelling is not redacted.
+    #[test]
+    fn ascii_folding_is_the_documented_guarantee() {
+        let p = prefix('\\');
+        // "Üser" spelled with lowercase "ü" is not folded, so it is not
+        // redacted; the exact-case spelling is still redacted.
+        let input = format!("{p}\u{FC}ser\\x");
+        assert_eq!(sanitize_text(&input, "\u{DC}ser"), input);
+        assert_eq!(
+            sanitize_text(&format!("{p}\u{DC}ser\\x"), "\u{DC}ser"),
+            format!("{p}<user>\\x")
+        );
     }
 }
 
