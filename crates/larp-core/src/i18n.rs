@@ -174,24 +174,27 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
-/// Mn/Me combining marks that sit inside the wide ranges below. They attach to
-/// the preceding glyph and occupy no column of their own.
-const COMBINING_MARKS: &[std::ops::RangeInclusive<u32>] = &[
-    0x302A..=0x302D, // Mn combining CJK tone marks
-    0x302E..=0x302F, // Me combining CJK iterative reading marks
-    0x3099..=0x309A, // Mn combining kana voiced / semi-voiced sound marks
-    0xA9E0..=0xA9FE, // Mn combining Inhangul tone marks
-    0xAA29..=0xAA32, // Mn combining Latin small letters (Cham script)
-    0xAA35..=0xAA36, // Mn combining Latin small letters (Cham script)
-    0xFE20..=0xFE2F, // Mn/Me combining half marks
+/// Unicode `Mn` non-spacing combining marks that sit inside the wide CJK /
+/// full-width ranges below (`0x2E80..=0x303E`, `0x3040..=0xA4CF`,
+/// `0xFE10..=0xFE6F`). They attach to the preceding glyph and occupy no column
+/// of their own.
+const WIDE_RANGE_COMBINING_MARKS: &[std::ops::RangeInclusive<u32>] = &[
+    0x302A..=0x302D, // Mn ideographic tone marks (inside 0x2E80..=0x303E)
+    0x3099..=0x309A, // Mn combining kana voiced / semi-voiced marks (inside 0x3040..=0xA4CF)
+    0xFE20..=0xFE2F, // Mn combining half marks (inside 0xFE10..=0xFE6F)
 ];
 
 /// Terminal / overlay column width of a single Unicode scalar value:
-/// 0 for combining marks, 2 for CJK / full-width characters, 1 for ASCII and
-/// European Latin.
+/// 0 for the CJK / half-mark `Mn` combining ranges in
+/// [`WIDE_RANGE_COMBINING_MARKS`], 2 for CJK / full-width characters, and 1
+/// for everything else (general combining-mark coverage outside those wide
+/// ranges is not claimed here).
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
-    if COMBINING_MARKS.iter().any(|range| range.contains(&cp)) {
+    if WIDE_RANGE_COMBINING_MARKS
+        .iter()
+        .any(|range| range.contains(&cp))
+    {
         0
     } else if matches!(
         cp,
@@ -282,21 +285,29 @@ mod tests {
     }
 
     #[test]
-    fn display_width_counts_combining_marks_as_zero_columns() {
-        // Mn/Me marks inside the wide 0x3040..=0xA4CF / 0xFE10..=0xFE6F ranges
-        // attach to the preceding glyph and must not claim a column.
+    fn display_width_counts_wide_range_combining_marks_as_zero_columns() {
+        // Mn marks inside the wide 0x2E80..=0x303E, 0x3040..=0xA4CF, and
+        // 0xFE10..=0xFE6F ranges attach to the preceding glyph with width 0.
+        assert_eq!(char_width('\u{302A}'), 0);
+        assert_eq!(char_width('\u{302D}'), 0);
         assert_eq!(char_width('\u{3099}'), 0);
         assert_eq!(char_width('\u{309A}'), 0);
-        assert_eq!(char_width('\u{302A}'), 0);
-        assert_eq!(char_width('\u{302F}'), 0);
-        assert_eq!(char_width('\u{A9E0}'), 0);
-        assert_eq!(char_width('\u{AA29}'), 0);
+        assert_eq!(char_width('\u{FE20}'), 0);
         assert_eq!(char_width('\u{FE2F}'), 0);
         assert_eq!(display_width("\u{3099}"), 0);
-        assert_eq!(display_width("\u{302F}"), 0);
-        // A mark only ever subtracts from the glyph it follows.
         assert_eq!(display_width("か\u{3099}"), 2);
         assert_eq!(display_width("设置\u{3099}"), 4);
+
+        // Hangul Mc spacing tone marks (U+302E..=U+302F) have advance width
+        // and must not be carved out as zero-width.
+        assert_eq!(char_width('\u{302E}'), 2);
+        assert_eq!(char_width('\u{302F}'), 2);
+
+        // Myanmar Extended-B Lo letters (U+A9E0..=U+A9FE) are visible letters
+        // outside the wide ranges and must remain width 1.
+        assert_eq!(char_width('\u{A9E0}'), 1);
+        assert_eq!(char_width('\u{A9FE}'), 1);
+
         // Neighbours of the mark blocks keep their previous widths.
         assert_eq!(char_width('\u{3041}'), 2);
         assert_eq!(char_width('\u{A9DF}'), 1);
