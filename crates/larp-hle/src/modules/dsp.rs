@@ -865,14 +865,29 @@ mod tests {
         );
         assert_eq!(reserved, expected_handles);
 
-        // Explicit linear per-connection retained-byte accounting:
-        // Stream shell + Status allocation per handle + HashMap bucket capacity.
+        // Retained-byte estimate, checked against a fixed upper budget.
+        // Measured on 64-bit: Stream 96 + Status 16 = 112 B per shell, and a
+        // map bucket is key 8 + Slot 24 + 1 control byte = 33 B. The budget
+        // constants are checked in (not derived from size_of), so growing the
+        // shell or the slot fails here instead of moving the budget with it.
+        const SHELL_BUDGET: usize = 128;
+        const BUCKET_BUDGET: usize = 40;
+        // hashbrown doubles its table when full, so after growth it is never
+        // less than 7/16 full: at most 16/7 (< 3) buckets per item.
+        const BUCKETS_PER_HANDLE: usize = 3;
         let per_shell_bytes = std::mem::size_of::<Stream>() + std::mem::size_of::<Status>();
         let per_bucket_bytes = std::mem::size_of::<usize>() + std::mem::size_of::<Slot>() + 1;
-        let retained_bytes = reserved * per_shell_bytes + table_cap * per_bucket_bytes;
+        assert!(per_shell_bytes <= SHELL_BUDGET, "shell grew: {per_shell_bytes} B");
+        assert!(per_bucket_bytes <= BUCKET_BUDGET, "slot grew: {per_bucket_bytes} B");
+        // Buckets from the reported capacity (capacity = 7/8 of buckets), not
+        // from allocator behaviour.
+        let buckets = (table_cap * 8).div_ceil(7);
+        let retained_bytes = reserved * per_shell_bytes + buckets * per_bucket_bytes;
+        let budget = reserved * (SHELL_BUDGET + BUCKETS_PER_HANDLE * BUCKET_BUDGET);
+        eprintln!("dsp churn: {reserved} handles retain ~{retained_bytes} B (budget {budget} B)");
         assert!(
-            retained_bytes >= reserved * per_shell_bytes,
-            "linear retained footprint must account for every retired shell"
+            retained_bytes <= budget,
+            "retained footprint {retained_bytes} B exceeds budget {budget} B for {reserved} handles"
         );
 
         // The limit still holds after all that churn: `max_streams` concurrent
