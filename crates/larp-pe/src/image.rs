@@ -759,17 +759,34 @@ mod tests {
         assert_eq!(info.entry_rva, 0);
     }
 
-    #[test]
-    fn entry_rva_outside_image_is_rejected() {
-        // Entry RVA >= SizeOfImage cannot be mapped; the image is malformed.
-        let err = ImageInfo::parse(&minimal_image(0x1000, 0x2000))
-            .expect_err("entry point outside the image must be rejected");
-        assert!(
-            matches!(err, PeError::Malformed(_)),
-            "expected Malformed, got {err:?}"
-        );
+    /// Parses a `minimal_image` whose only fault is `entry_rva`, and returns the
+    /// malformed-image message. SizeOfImage stays 0x2000 so the `.text` section
+    /// [0x1000, 0x2000) is valid: only the entry-point check can reject it.
+    fn entry_rva_error(entry_rva: u32) -> String {
+        match ImageInfo::parse(&minimal_image(0x2000, entry_rva)) {
+            Err(PeError::Malformed(msg)) => msg,
+            other => panic!("entry RVA {entry_rva:#x}: expected Malformed, got {other:?}"),
+        }
+    }
 
-        // The boundary itself (entry == SizeOfImage) is also outside.
-        assert!(ImageInfo::parse(&minimal_image(0x1000, 0x1000)).is_err());
+    #[test]
+    fn entry_rva_last_byte_of_image_parses() {
+        // 0x1FFF is the last mapped byte of a 0x2000 image.
+        let info = ImageInfo::parse(&minimal_image(0x2000, 0x1fff)).expect("entry inside image");
+        assert_eq!(info.entry_rva, 0x1fff);
+    }
+
+    #[test]
+    fn entry_rva_equal_to_size_of_image_is_rejected() {
+        let msg = entry_rva_error(0x2000);
+        assert!(msg.contains("entry point RVA 0x2000"), "{msg}");
+        assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
+    }
+
+    #[test]
+    fn entry_rva_past_size_of_image_is_rejected() {
+        let msg = entry_rva_error(0x2001);
+        assert!(msg.contains("entry point RVA 0x2001"), "{msg}");
+        assert!(msg.contains("SizeOfImage 0x2000"), "{msg}");
     }
 }
