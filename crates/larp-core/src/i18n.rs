@@ -122,6 +122,35 @@ fn ui_languages_with_retry(
     Err(ERROR_INSUFFICIENT_BUFFER)
 }
 
+/// One `GetUserPreferredUILanguages` call, with the Win32 call itself injected as `api`.
+///
+/// `api` receives the buffer (`None` for the size query, otherwise exactly `capacity` UTF-16
+/// units) and the `pcchLanguagesBuffer` in/out value, and returns whether the call succeeded.
+/// That value is the buffer capacity in units on input (0 for the null-buffer size query) and the
+/// units written, or required, on output. Passing 0 together with a non-null buffer makes the
+/// real call fail every time, so the input must be `capacity`. `last_error` is read only after a
+/// failed call. A successful size query returns a zeroed buffer of the reported length.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ui_languages_call(
+    capacity: usize,
+    api: impl FnOnce(Option<&mut [u16]>, &mut u32) -> bool,
+    last_error: impl FnOnce() -> i32,
+) -> Result<Vec<u16>, i32> {
+    let mut size = capacity as u32;
+    let mut scratch = vec![0u16; capacity];
+    let ok = api(if capacity == 0 { None } else { Some(&mut scratch) }, &mut size);
+    if !ok {
+        return Err(last_error());
+    }
+    if capacity == 0 {
+        // Size query: the API reports the required unit count in `size`. Return a buffer of
+        // that length so the retry helper uses it as the capacity of the data call.
+        Ok(vec![0u16; size as usize])
+    } else {
+        Ok(scratch)
+    }
+}
+
 #[cfg(windows)]
 fn system_languages() -> Vec<String> {
     #[link(name = "kernel32")]
@@ -131,30 +160,23 @@ fn system_languages() -> Vec<String> {
 
     const MUI_LANGUAGE_NAME: u32 = 8;
     let result = ui_languages_with_retry(|capacity| {
-        let (mut count, mut size) = (0u32, 0u32);
-        // SAFETY: capacity 0 passes a null buffer to query the required count; otherwise
-        // `scratch` holds exactly `capacity` UTF-16 units.
-        let mut scratch = vec![0u16; capacity];
-        let ok = unsafe {
-            GetUserPreferredUILanguages(
-                MUI_LANGUAGE_NAME,
-                &mut count,
-                if capacity == 0 { std::ptr::null_mut() } else { scratch.as_mut_ptr() },
-                &mut size,
-            )
-        };
-        if ok != 0 {
-            if capacity == 0 {
-                // Size query: the API reports the required unit count in `size`.
-                // Return a buffer of that length so the helper uses it as the
-                // capacity for the data call (helper contract: len == capacity).
-                Ok(vec![0u16; size as usize])
-            } else {
-                Ok(scratch)
-            }
-        } else {
-            Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
-        }
+        ui_languages_call(
+            capacity,
+            |names, size| {
+                let mut count = 0u32;
+                // SAFETY: `names` is either None (null, with `*size == 0`, a size query) or a
+                // buffer of exactly `*size` UTF-16 units, as the API requires.
+                unsafe {
+                    GetUserPreferredUILanguages(
+                        MUI_LANGUAGE_NAME,
+                        &mut count,
+                        names.map_or(std::ptr::null_mut(), |n| n.as_mut_ptr()),
+                        size,
+                    ) != 0
+                }
+            },
+            || std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+        )
     });
     result.unwrap_or_default()
 }
@@ -347,6 +369,100 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 3, "expected a size query plus two data calls");
         assert_eq!(result, ["en-US", "de-DE"]);
+    }
+
+    /// A fake `GetUserPreferredUILanguages` that enforces the real contract: with a buffer,
+    /// `*size` is the capacity on input and the call fails unless it covers `needed` units.
+    fn fake_api(
+        needed: usize,
+        names: &[&str],
+    ) -> impl Fn(Option<&mut [u16]>, &mut u32) -> bool + use<> {
+        let tags = encode_tags(names, needed);
+        move |buf, size| match buf {
+            None => {
+                *size = needed as u32;
+                true
+            }
+            Some(buf) => {
+                if (*size as usize) < needed || buf.len() < needed {
+                    return false;
+                }
+                buf[..needed].copy_from_slice(&tags);
+                *size = needed as u32;
+                true
+            }
+        }
+    }
+
+    #[test]
+    fn ui_languages_call_passes_the_capacity_as_the_in_out_size() {
+        // Regression: the data call passed size 0 with a non-null buffer, which the real API
+        // rejects every time, so Windows always fell back to English.
+        let r = ui_languages_call(
+            12,
+            |buf, size| {
+                assert_eq!(buf.map(|b| b.len()), Some(12));
+                assert_eq!(*size, 12, "capacity must be the input size");
+                true
+            },
+            || panic!("no error expected"),
+        );
+        assert_eq!(r.unwrap().len(), 12);
+        let r = ui_languages_call(
+            0,
+            |buf, size| {
+                assert!(buf.is_none(), "size query uses a null buffer");
+                assert_eq!(*size, 0);
+                *size = 7;
+                true
+            },
+            || panic!("no error expected"),
+        );
+        assert_eq!(r.unwrap(), vec![0u16; 7]);
+    }
+
+    #[test]
+    fn ui_languages_call_reports_the_last_error_on_failure() {
+        let r = ui_languages_call(4, |_, _| false, || 122);
+        assert_eq!(r, Err(122));
+    }
+
+    /// The real call: Windows always has at least one UI language. A data call
+    /// that passes size 0 with a buffer fails every time and returns nothing.
+    #[cfg(windows)]
+    #[test]
+    fn system_languages_reports_at_least_one_language() {
+        let tags = system_languages();
+        assert!(!tags.is_empty(), "GetUserPreferredUILanguages returned no language");
+    }
+
+    #[test]
+    fn ui_languages_succeed_through_the_real_call_contract() {
+        let needed = 12; // "en-US\0de-DE\0"
+        let api = fake_api(needed, &["en-US", "de-DE"]);
+        let result = ui_languages_with_retry(|capacity| ui_languages_call(capacity, &api, || 122));
+        assert_eq!(result.unwrap(), ["en-US", "de-DE"]);
+    }
+
+    #[test]
+    fn ui_languages_grow_when_the_list_grows_after_the_size_query() {
+        // The size query reports 12 units, then the list grows to 20: the 12-unit data call
+        // fails with ERROR_INSUFFICIENT_BUFFER and the doubled 24-unit call succeeds.
+        let grown = fake_api(20, &["en-US", "de-DE", "fr"]);
+        let result = ui_languages_with_retry(|capacity| {
+            ui_languages_call(
+                capacity,
+                |buf, size| {
+                    if buf.is_none() {
+                        *size = 12;
+                        return true;
+                    }
+                    grown(buf, size)
+                },
+                || 122,
+            )
+        });
+        assert_eq!(result.unwrap(), ["en-US", "de-DE", "fr"]);
     }
 
     #[test]
