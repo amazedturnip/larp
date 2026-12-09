@@ -396,28 +396,54 @@ fn parse_tls(
     if directory_rva == 0 {
         return Ok(None);
     }
-    // Header values are untrusted: the directory itself must lie inside the
-    // image, not merely be backed by file data.
-    if directory_rva >= size_of_image {
+    // Header values are untrusted: the entire TLS directory span (both the
+    // fields we read and the declared data-directory size) must lie inside
+    // the image, not merely be backed by raw section padding.
+    let min_dir_size = (layout::TLS64_ADDRESS_OF_CALLBACKS + 8) as u32;
+    let dir_span = dd.size.get(LE).max(min_dir_size);
+    let directory_end = directory_rva.checked_add(dir_span).ok_or_else(|| {
+        PeError::Malformed(format!(
+            "TLS directory RVA {directory_rva:#x} + size {dir_span:#x} overflows image bounds"
+        ))
+    })?;
+    if directory_end > size_of_image {
         return Err(PeError::Malformed(format!(
-            "TLS directory RVA {directory_rva:#x} is outside the image (size {size_of_image:#x})"
+            "TLS directory {directory_rva:#x}..{directory_end:#x} is outside the image (size {size_of_image:#x})"
         )));
     }
     let sections = file.section_table();
     let tls = sections
         .pe_data_at(data, directory_rva)
         .ok_or_else(|| PeError::Malformed("TLS directory outside of sections".into()))?;
-    let callbacks_va = layout::read_u64(tls, layout::TLS64_ADDRESS_OF_CALLBACKS)
+    let tls_in_image = &tls[..tls.len().min((size_of_image - directory_rva) as usize)];
+    let callbacks_va = layout::read_u64(tls_in_image, layout::TLS64_ADDRESS_OF_CALLBACKS)
         .ok_or_else(|| PeError::Malformed("truncated TLS directory".into()))?;
 
     let mut callback_rvas = Vec::new();
     if callbacks_va != 0 {
         let array_rva = va_to_rva(callbacks_va, image_base)?;
+        if array_rva >= size_of_image {
+            return Err(PeError::Malformed(format!(
+                "TLS callback array RVA {array_rva:#x} is outside the image (size {size_of_image:#x})"
+            )));
+        }
         let array = sections
             .pe_data_at(data, array_rva)
             .ok_or_else(|| PeError::Malformed("TLS callback array outside of sections".into()))?;
-        for slot in array.as_chunks::<8>().0.iter().take(MAX_TLS_CALLBACKS) {
-            let va = u64::from_le_bytes(*slot);
+        let max_in_image = (size_of_image - array_rva) as usize;
+        for i in 0..MAX_TLS_CALLBACKS {
+            let slot_off = i * 8;
+            let slot_end = slot_off + 8;
+            if slot_end > max_in_image {
+                return Err(PeError::Malformed(format!(
+                    "TLS callback array slot at RVA {:#x} crosses the image boundary (size {size_of_image:#x})",
+                    array_rva.saturating_add(slot_off as u32)
+                )));
+            }
+            let Some(slot_bytes) = array.get(slot_off..slot_end) else {
+                break;
+            };
+            let va = u64::from_le_bytes(slot_bytes.try_into().unwrap());
             if va == 0 {
                 break;
             }
@@ -544,6 +570,82 @@ mod tests {
         let ok = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
         let info = ImageInfo::parse(&ok).expect("in-image TLS directory must parse");
         assert_eq!(info.tls.map(|t| t.directory_rva), Some(0x1000));
+    }
+
+    #[test]
+    fn tls_directory_straddling_image_boundary_is_rejected() {
+        const SECTION_HEADER: usize = 0x188;
+        const OPTIONAL_HEADER: usize = 0x98;
+        const TLS_DIRECTORY: usize = OPTIONAL_HEADER + layout::OPT_DATA_DIRECTORY + 9 * 8;
+
+        // Section RVA 0x1000, VirtualSize 0x100, SizeOfRawData 0x200,
+        // SizeOfImage 0x1100. Directory RVA 0x10F0 starts inside the image
+        // and is backed by raw section padding, but its 0x28-byte span
+        // crosses SizeOfImage.
+        let mut data = build_pe_with_tls_callback(0);
+        data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60]
+            .copy_from_slice(&0x1100u32.to_le_bytes()); // SizeOfImage
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12].copy_from_slice(&0x100u32.to_le_bytes());
+        data[TLS_DIRECTORY..TLS_DIRECTORY + 4].copy_from_slice(&0x10F0u32.to_le_bytes());
+        let callbacks = 0x200 + 0xF0 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        data[callbacks..callbacks + 8].fill(0);
+
+        let err = ImageInfo::parse(&data)
+            .expect_err("TLS directory straddling SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(ref m) if m.contains("outside the image")),
+            "expected directory span bound to fire, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn tls_callback_array_straddling_image_boundary_is_rejected() {
+        const SECTION_HEADER: usize = 0x188;
+        const OPTIONAL_HEADER: usize = 0x98;
+
+        // Helper: section RVA 0x1000, VirtualSize 0x100, SizeOfRawData 0x200,
+        // SizeOfImage 0x1100; TLS directory stays at RVA 0x1000 (file 0x200).
+        let make_padded = |array_rva: u32, first_cb_va: u64| {
+            let mut data = build_pe_with_tls_callback(0);
+            data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60]
+                .copy_from_slice(&0x1100u32.to_le_bytes());
+            data[SECTION_HEADER + 8..SECTION_HEADER + 12]
+                .copy_from_slice(&0x100u32.to_le_bytes());
+            let callbacks_field = 0x200 + layout::TLS64_ADDRESS_OF_CALLBACKS;
+            data[callbacks_field..callbacks_field + 8]
+                .copy_from_slice(&(IMAGE_BASE + u64::from(array_rva)).to_le_bytes());
+            let file_off = 0x200 + (array_rva - 0x1000) as usize;
+            data[file_off..file_off + 8].copy_from_slice(&first_cb_va.to_le_bytes());
+            data[file_off + 8..file_off + 16].fill(0);
+            data
+        };
+
+        // First 8-byte slot straddles SizeOfImage (0x10FC..0x1104), backed by
+        // raw section padding.
+        let first_straddles = make_padded(0x10FC, 0);
+        let err = ImageInfo::parse(&first_straddles)
+            .expect_err("callback array first slot crossing SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(ref m) if m.contains("crosses the image boundary")),
+            "expected callback array bound to fire, got {err:?}"
+        );
+
+        // First slot is a valid callback inside the image, but the next 8-byte
+        // slot (terminator) straddles SizeOfImage (0x10FC..0x1104).
+        let second_straddles = make_padded(0x10F4, IMAGE_BASE + 0x1040);
+        let err = ImageInfo::parse(&second_straddles)
+            .expect_err("callback array trailing slot crossing SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(ref m) if m.contains("crosses the image boundary")),
+            "expected callback array bound to fire, got {err:?}"
+        );
+
+        // Exact fit: callback slot + null terminator end right at SizeOfImage
+        // (0x10F0..0x1100).
+        let exact_fit = make_padded(0x10F0, IMAGE_BASE + 0x1040);
+        let info = ImageInfo::parse(&exact_fit)
+            .expect("callback array ending exactly at SizeOfImage must parse");
+        assert_eq!(info.tls.expect("TLS present").callback_rvas, vec![0x1040]);
     }
 
     #[test]
