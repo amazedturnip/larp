@@ -289,26 +289,26 @@ fn env_with(
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<(String, f64)> {
     let text = if matches!(s.target, Target::OutputSize { .. }) {
-        // The first variable that is set and whose text is a value this
-        // option takes; one that is set but not a value no longer hides the
-        // next, so a valid `LARP_RESOLUTION` still counts.
-        let mut set = false;
-        let picked = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
-            .into_iter()
-            .find_map(|name| {
-                let text = lookup(name)?;
-                set = true;
-                Some((text.trim().to_owned(), output_size_value(s, &text)?))
-            });
-        return match picked {
-            Some(p) => Some(p),
-            None => {
-                if set {
-                    tracing::warn!("settings: {var}: no set variable is a value this option takes, not used");
-                }
-                None
+        // The first variable that is set and whose trimmed text is a value
+        // this option takes; empty/blank values are treated as unset, and
+        // an invalid value logs a warning under its own variable name before
+        // falling through so a valid `LARP_RESOLUTION` still counts.
+        for name in ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var] {
+            let Some(raw) = lookup(name) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        };
+            if let Some(value) = output_size_value(s, trimmed) {
+                return Some((trimmed.to_owned(), value));
+            }
+            tracing::warn!(
+                "settings: {name}={trimmed} is not a value this option takes, not used"
+            );
+        }
+        return None;
     } else {
         lookup(var)?
     };
@@ -363,7 +363,7 @@ fn env_with(
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`) or shorthand (`1440p`).
-        Target::OutputSize { .. } => output_size_value(s, &text),
+        Target::OutputSize { .. } => output_size_value(s, text.trim()),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -1905,43 +1905,38 @@ mod tests {
         );
     }
 
-    /// The variables the output size is read from, in their precedence order.
-    const SIZE_VARS: [&str; 3] = ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", "LARP_RESOLUTION"];
-
-    /// What the real pre-fix code did: the first variable that is set wins,
-    /// whatever its text, and a text that is not a value gives nothing.
-    fn pre_fix_resolution(lookup: &[(&str, Option<&str>)]) -> Option<(String, f64)> {
-        let def = SETTINGS
-            .iter()
-            .find(|s| matches!(s.target, Target::OutputSize { .. }))
-            .expect("resolution setting exists");
-        let text = SIZE_VARS
-            .into_iter()
-            .find_map(|name| {
-                lookup
-                    .iter()
-                    .find(|(n, _)| *n == name)
-                    .and_then(|(_, v)| v.map(str::to_owned))
-            })?;
-        let value = super::output_size_value(def, &text)?;
-        Some((text.trim().to_owned(), value))
-    }
-
-    /// A variable that is set but is not a value this option takes no longer
-    /// hides the ones after it: `LARP_RESOLUTION` still counts. Before the
-    /// fix the selection stopped at the first set variable and gave nothing.
+    /// Empty, whitespace-only, or invalid values in a higher-priority variable
+    /// no longer hide a valid lower-priority variable, and surrounding
+    /// whitespace around a valid value is trimmed before lookup.
     #[test]
     fn output_size_env_falls_past_an_invalid_value() {
-        let vars = [
-            ("LARP_NATIVE_OUTPUT", Some("")),
+        // Empty or blank higher-priority variable is treated as unset.
+        for blank in ["", "   "] {
+            let got = resolution_from_env(&[
+                ("LARP_NATIVE_OUTPUT", Some(blank)),
+                ("LARP_RESOLUTION", Some("1080p")),
+            ]);
+            assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
+            assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
+        }
+
+        // Non-empty invalid higher-priority variable falls through to a valid one.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some("216p")),
             ("LARP_RESOLUTION", Some("1080p")),
-        ];
-        // The old code stops at the first set variable and takes nothing.
-        assert_eq!(pre_fix_resolution(&vars), None);
-        let got = resolution_from_env(&vars);
-        assert_eq!(got.as_ref().map(|(t, _)| t), Some(&"1080p".to_owned()));
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("1080p"));
         assert_eq!(got.map(|(_, v)| size_of(v)), Some((1920, 1080)));
-        // An invalid value in every variable still gives nothing.
+
+        // Valid value with leading/trailing whitespace is trimmed and wins.
+        let got = resolution_from_env(&[
+            ("LARP_NATIVE_OUTPUT", Some(" 2560x1440 ")),
+            ("LARP_RESOLUTION", Some("1080p")),
+        ]);
+        assert_eq!(got.as_ref().map(|(t, _)| t.as_str()), Some("2560x1440"));
+        assert_eq!(got.map(|(_, v)| size_of(v)), Some((2560, 1440)));
+
+        // An invalid value in every set variable still gives nothing.
         assert_eq!(
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
