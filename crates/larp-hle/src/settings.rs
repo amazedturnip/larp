@@ -305,7 +305,8 @@ fn env_with(
                 return Some((trimmed.to_owned(), value));
             }
             tracing::warn!(
-                "settings: {name}={trimmed} is not a value this option takes, not used"
+                "settings: {name}={trimmed} is not a value this option takes ({}), not used",
+                env_values(s)
             );
         }
         return None;
