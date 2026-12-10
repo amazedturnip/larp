@@ -153,6 +153,9 @@ mod tests {
         let spaced = Title::from_manifest("<Game><TitleId>0x0000 1234</TitleId></Game>");
         assert_eq!(spaced.id, 0x1234);
 
+        let upper = Title::from_manifest("<Game><TitleId>0X00001234</TitleId></Game>");
+        assert_eq!(upper.id, 0x1234);
+
         // A well-formed manifest is unchanged.
         let plain = Title::from_manifest("<Game><TitleId>00001234</TitleId></Game>");
         assert_eq!(plain.id, 0x1234);
