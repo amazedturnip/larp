@@ -139,7 +139,7 @@ impl Title {
 }
 
 #[cfg(test)]
-mod tests {
+mod title_id_tests {
     use super::*;
 
     /// A `TitleId` spelled with a `0x` prefix (or with spaces inside it) is
