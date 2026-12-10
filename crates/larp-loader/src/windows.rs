@@ -214,7 +214,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
         return Ok(());
     };
     let _ = std::fs::remove_file(&tmp);
-    if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
+    if std::fs::File::open(path).is_ok_and(|file| same_image(file, bytes)) {
         return Ok(());
     }
     Err(error)
