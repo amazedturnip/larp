@@ -453,8 +453,9 @@ fn module_path_growing(buf: &mut [u16], mut get: impl FnMut(&mut [u16]) -> usize
     if n < buf.len() {
         return String::from_utf16_lossy(&buf[..n]);
     }
-    // n == buf.len(): the path was cut off at the buffer size.
-    let truncated = String::from_utf16_lossy(&buf[..buf.len()]);
+    // n == buf.len(): the path was cut off at the buffer size, and Windows put a NUL in the
+    // buffer's last unit, which the fallback text must not keep.
+    let truncated = String::from_utf16_lossy(buf).trim_end_matches('\0').to_owned();
     let mut cap = buf.len();
     while cap < MAX_PATH_UNITS {
         cap = (cap.max(1) * 2).min(MAX_PATH_UNITS);
@@ -643,14 +644,19 @@ mod module_path_growing_tests {
     use super::{MAX_PATH_UNITS, module_path_growing};
 
     /// A fake `GetModuleFileNameW` for a path of `len` units: it needs `len + 1` units (the
-    /// NUL). When the buffer is smaller it truncates and returns the buffer size, like the real
-    /// call. Records every buffer size it is called with.
+    /// NUL). When the buffer is smaller it truncates, NUL-terminates in the last unit and
+    /// returns the buffer size, like the real call. Records every buffer size it is called with.
     fn fake(len: usize, sizes: &mut Vec<usize>) -> impl FnMut(&mut [u16]) -> usize + '_ {
         move |buf| {
             sizes.push(buf.len());
             let n = len.min(buf.len());
             buf[..n].fill(u16::from(b'a'));
-            if len + 1 > buf.len() { buf.len() } else { len }
+            if len + 1 > buf.len() {
+                buf[buf.len() - 1] = 0;
+                buf.len()
+            } else {
+                len
+            }
         }
     }
 
@@ -684,7 +690,8 @@ mod module_path_growing_tests {
         let mut sizes = Vec::new();
         let mut buf = [0u16; 520];
         let path = module_path_growing(&mut buf, fake(40_000, &mut sizes));
-        assert_eq!(path.len(), 520, "falls back to the first, truncated result");
+        assert_eq!(path.len(), 519, "falls back to the first, truncated result");
+        assert!(!path.contains('\0'), "without the NUL Windows wrote in the last unit");
         assert_eq!(*sizes.last().unwrap(), MAX_PATH_UNITS);
         assert!(sizes.iter().all(|&n| n <= MAX_PATH_UNITS));
     }
