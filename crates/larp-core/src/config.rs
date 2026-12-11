@@ -155,8 +155,9 @@ fn default_data_dir() -> Result<PathBuf> {
 /// [`default_data_dir`] over the given values, each read as [`default_base`]
 /// reads its own. Data an earlier larp left in the cache folder
 /// (`<cache base>/larp/data`) is still used while the new folder does not
-/// exist yet, so existing saves and settings are kept; once the new folder
-/// exists it wins. With `LOCALAPPDATA` both are the same folder.
+/// exist yet, or when no data base can be found at all, so existing saves
+/// and settings are kept; once the new folder exists it wins. With
+/// `LOCALAPPDATA` both are the same folder.
 fn default_data_dir_from(
     local: Option<&OsStr>,
     xdg_data: Option<&OsStr>,
@@ -164,17 +165,12 @@ fn default_data_dir_from(
     home: Option<&OsStr>,
 ) -> Result<PathBuf> {
     let under = |base: PathBuf| base.join("larp").join("data");
-    let preferred = base_under(local, xdg_data, home, ".local/share")
-        .map(under)
-        .context("cannot determine a user directory; set LARP_DATA_DIR")?;
-    if !preferred.exists() {
-        if let Some(legacy) = default_base(local, xdg_cache, home).map(under) {
-            if legacy.exists() {
-                return Ok(legacy);
-            }
-        }
+    let legacy = || default_base(local, xdg_cache, home).map(under).filter(|p| p.exists());
+    match base_under(local, xdg_data, home, ".local/share").map(under) {
+        Some(preferred) if preferred.exists() => Ok(preferred),
+        Some(preferred) => Ok(legacy().unwrap_or(preferred)),
+        None => legacy().context("cannot determine a user directory; set LARP_DATA_DIR"),
     }
-    Ok(preferred)
 }
 
 #[cfg(test)]
@@ -409,6 +405,21 @@ mod tests {
         std::fs::create_dir_all(&legacy).expect("create legacy data dir");
         let got = default_data_dir_from(None, None, None, Some(home.as_os_str()));
         assert_eq!(got.ok(), Some(legacy));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With no data base at all (only `XDG_CACHE_HOME` set), data an earlier
+    /// larp left under the cache base is still found; with none there, the
+    /// missing base stays an error.
+    #[test]
+    fn cache_folder_data_is_kept_when_no_data_base_resolves() {
+        let root = scratch("legacy-cache-only");
+        let cache = root.join("xdg-cache");
+        let legacy = cache.join("larp").join("data");
+        let data = || default_data_dir_from(None, None, Some(cache.as_os_str()), None);
+        assert!(data().is_err(), "no data base and no data in the cache folder");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+        assert_eq!(data().ok(), Some(legacy));
         let _ = std::fs::remove_dir_all(&root);
     }
 
