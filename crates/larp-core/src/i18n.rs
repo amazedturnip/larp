@@ -99,11 +99,12 @@ fn parse_ui_languages(names: &[u16]) -> Vec<String> {
         .collect()
 }
 
-/// Runs the two-call `GetUserPreferredUILanguages` sequence through `query`, retrying with a
-/// doubled buffer when the second call fails with `ERROR_INSUFFICIENT_BUFFER` instead of
-/// silently falling back to English. `query` receives the buffer capacity in UTF-16 units
-/// (0 means a null-buffer size query) and returns the buffer contents on success or the Win32
-/// error code on failure.
+/// Runs the two-call `GetUserPreferredUILanguages` sequence through `query`, retrying when the
+/// data call fails with `ERROR_INSUFFICIENT_BUFFER` instead of silently falling back to English.
+/// Each retry asks for the required size again, since the list can grow between calls, and uses
+/// the larger of that size and double the buffer that failed. `query` receives the buffer
+/// capacity in UTF-16 units (0 means a null-buffer size query) and returns the buffer contents
+/// on success or the Win32 error code on failure.
 fn ui_languages_with_retry(
     mut query: impl FnMut(usize) -> Result<Vec<u16>, i32>,
 ) -> Result<Vec<String>, i32> {
@@ -115,7 +116,10 @@ fn ui_languages_with_retry(
     for attempt in 0..MAX_ATTEMPTS {
         match query(size) {
             Ok(names) => return Ok(parse_ui_languages(&names)),
-            Err(ERROR_INSUFFICIENT_BUFFER) if attempt + 1 < MAX_ATTEMPTS => size = size.saturating_mul(2),
+            Err(ERROR_INSUFFICIENT_BUFFER) if attempt + 1 < MAX_ATTEMPTS => {
+                let required = query(0)?.len();
+                size = required.max(size.saturating_mul(2));
+            }
             Err(code) => return Err(code),
         }
     }
@@ -355,7 +359,8 @@ mod tests {
     fn ui_language_query_retries_on_insufficient_buffer_instead_of_dropping_languages() {
         // The size query reports 12 units, but the API fails the 12-unit call with
         // ERROR_INSUFFICIENT_BUFFER and only succeeds with a doubled buffer. Pre-fix code
-        // returned Vec::new() here; the retry must recover the languages.
+        // returned Vec::new() here; the retry must recover the languages. The fresh size
+        // query still says 12, so the retry falls back to doubling.
         let mut calls = 0;
         let result = ui_languages_with_retry(|capacity| {
             calls += 1;
@@ -367,7 +372,7 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(calls, 3, "expected a size query plus two data calls");
+        assert_eq!(calls, 4, "expected two size queries and two data calls");
         assert_eq!(result, ["en-US", "de-DE"]);
     }
 
@@ -442,6 +447,35 @@ mod tests {
         let api = fake_api(needed, &["en-US", "de-DE"]);
         let result = ui_languages_with_retry(|capacity| ui_languages_call(capacity, &api, || 122));
         assert_eq!(result.unwrap(), ["en-US", "de-DE"]);
+    }
+
+    #[test]
+    fn ui_languages_retry_with_the_size_the_api_reports_after_a_jump() {
+        // The list grows from 7 to 61 units between the size query and the data call.
+        // Doubling alone tries 7, 14, 28 and 56 and never reaches 61, so the retry must
+        // use the size a fresh query reports.
+        let grown = fake_api(61, &["en-US", "de-DE", "fr-FR"]);
+        let size_queries = std::cell::Cell::new(0);
+        let mut capacities = Vec::new();
+        let result = ui_languages_with_retry(|capacity| {
+            capacities.push(capacity);
+            ui_languages_call(
+                capacity,
+                |buf, size| {
+                    if buf.is_none() {
+                        size_queries.set(size_queries.get() + 1);
+                        if size_queries.get() == 1 {
+                            *size = 7;
+                            return true;
+                        }
+                    }
+                    grown(buf, size)
+                },
+                || 122,
+            )
+        });
+        assert_eq!(result.unwrap(), ["en-US", "de-DE", "fr-FR"]);
+        assert_eq!(capacities, [0, 7, 0, 61]);
     }
 
     #[test]
