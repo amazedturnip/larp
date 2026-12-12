@@ -21,18 +21,23 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
     Scc,
     V(u8),
+    /// Bit 9 of HW_REG_MODE, which scalar instructions set for the entire wave.
+    ModeIeee,
 }
 
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
+/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
+/// into moves) may carry it and the codes above it; elsewhere the IR refuses
+/// them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -202,6 +207,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     let next_offsets: Vec<Option<usize>> = (0..list.len())
         .map(|i| list.get(i + 1).map(|n| n.offset))
         .collect();
+    let mut writes_ieee = false;
     for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
         let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
         let name = machine.name().ok_or(ShaderError::Unsupported {
@@ -231,20 +237,21 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
                 Flow::Stop => Exit::End,
             };
         }
-        if let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? {
-            // Lanes disabled in EXEC keep the old value.
-            for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-                if !reads.contains(w) {
-                    reads.push(*w);
-                }
-            }
-            let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
+        if let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, true)? {
+            writes_ieee |= writes.last() == Some(&(Reg::ModeIeee, NONE));
             blocks[b].insts.push(Inst {
                 machine,
                 fields,
-                reads: unset(reads),
-                writes: unset(writes),
+                reads,
+                writes,
             });
+        }
+    }
+    if writes_ieee {
+        for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
+            if inst.name() == "v_med3_f32" {
+                inst.reads.push((Reg::ModeIeee, NONE));
+            }
         }
     }
     link(&mut blocks);
@@ -267,7 +274,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -332,18 +339,18 @@ fn unspill(
         let Some(name) = inst.name() else { return Vec::new() };
         let fields = inst.fields(wave64);
         let park = parked(inst, &fields);
-        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs) else {
+        let Ok(effects) = effects(inst, &fields, name, lanes, vgprs, false) else {
             return Vec::new();
         };
         let mut codes = Vec::new();
         let mut from = Vec::new();
         if let Some((reads, writes)) = effects {
-            for &reg in &writes {
+            for &(reg, _) in &writes {
                 if let Reg::S(c) = reg {
                     codes.push(c);
                 }
             }
-            for &reg in &reads {
+            for &(reg, _) in &reads {
                 if let Reg::S(c) = reg {
                     from.push(c);
                 }
@@ -354,7 +361,7 @@ fn unspill(
             // ordinary ones. (Relative writes still do.)
             let relative = name == "v_movrels_b32";
             let n_reads = reads.len();
-            for (k, reg) in reads.into_iter().chain(writes).enumerate() {
+            for (k, (reg, _)) in reads.into_iter().chain(writes).enumerate() {
                 if relative && k < n_reads && matches!(reg, Reg::V(_)) {
                     continue;
                 }
@@ -362,7 +369,7 @@ fn unspill(
                     Reg::S(c) => used[usize::from(c)] = true,
                     Reg::V(r) if park.is_some_and(|p| p.1 == r) => stores[usize::from(r)] = true,
                     Reg::V(r) => other[usize::from(r)] = true,
-                    Reg::Scc => {}
+                    Reg::Scc | Reg::ModeIeee => {}
                 }
             }
         }
@@ -526,7 +533,7 @@ fn unspill(
             offset: list[i].offset,
             encoding,
             opcode,
-            words: vec![word],
+            words: gfx10::Words::from([word]),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -956,20 +963,14 @@ pub(crate) fn inst_of(machine: Instruction, wave64: bool, vgprs: u16) -> Result<
         what: "unknown opcode",
     })?;
     let fields = machine.fields(wave64);
-    let Some((mut reads, writes)) = effects(&machine, &fields, name, lanes, vgprs)? else {
+    let Some((reads, writes)) = effects(&machine, &fields, name, lanes, vgprs, true)? else {
         return Ok(None);
     };
-    for w in writes.iter().filter(|w| matches!(w, Reg::V(_))) {
-        if !reads.contains(w) {
-            reads.push(*w);
-        }
-    }
-    let unset = |regs: Vec<Reg>| regs.into_iter().map(|r| (r, NONE)).collect();
     Ok(Some(Inst {
         machine,
         fields,
-        reads: unset(reads),
-        writes: unset(writes),
+        reads,
+        writes,
     }))
 }
 
@@ -1672,7 +1673,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         for phi in &join.phis {
             let scalar = match phi.reg {
                 Reg::S(c) => c != 126 && c != 127,
-                Reg::Scc => true,
+                Reg::Scc | Reg::ModeIeee => true,
                 Reg::V(_) => false,
             };
             // (a join nothing reads shows no one the difference)
@@ -1806,8 +1807,8 @@ fn copy_through_phis(p: &Program, copy: &mut std::collections::HashMap<Value, Va
 
 /// Placeholder before renaming.
 pub(crate) const NONE: Value = Value(u32::MAX);
-/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255.
-const REGS: usize = 256 + 1 + 256;
+/// Scalar codes 0-255 (from [`PARKED`] up: parked scalars), SCC, VGPRs 0-255, MODE.IEEE.
+const REGS: usize = 256 + 1 + 256 + 1;
 type RegSet = [u64; REGS.div_ceil(64)];
 
 fn index(reg: Reg) -> usize {
@@ -1815,6 +1816,7 @@ fn index(reg: Reg) -> usize {
         Reg::S(c) => usize::from(c),
         Reg::Scc => 256,
         Reg::V(r) => 257 + usize::from(r),
+        Reg::ModeIeee => 513,
     }
 }
 
@@ -1822,7 +1824,9 @@ fn reg_at(i: usize) -> Reg {
     match i {
         0..256 => Reg::S(i as u8),
         256 => Reg::Scc,
-        _ => Reg::V((i - 257) as u8),
+        257..=512 => Reg::V((i - 257) as u8),
+        513 => Reg::ModeIeee,
+        _ => unreachable!("register index outside RegSet"),
     }
 }
 
@@ -1838,7 +1842,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 
 /// In [`Reg`] order, which is also index order. Ported from slatefield's
 /// sparse register-set walk in VIctory/Darner: most blocks use only a
-/// handful of the 513 possible registers.
+/// handful of registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     let (mut word, mut bits) = (0, set[0]);
     std::iter::from_fn(move || loop {
@@ -2216,7 +2220,7 @@ const DROPPED: &[&str] = &[
 ];
 
 /// Registers read, registers written.
-type Effects = (Vec<Reg>, Vec<Reg>);
+type Effects = (Vec<(Reg, Value)>, Vec<(Reg, Value)>);
 
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.
@@ -2225,10 +2229,10 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
     if let Some(s) = crate::emit::sites::Synthetic::of(&inst.machine) {
         return s.operand_reads(lanes);
     }
-    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs)
+    effects(&inst.machine, &inst.fields, inst.name(), lanes, p.vgprs, false)
         .ok()
         .flatten()
-        .map_or_else(Vec::new, |e| e.0)
+        .map_or_else(Vec::new, |e| e.0.into_iter().map(|(r, _)| r).collect())
 }
 
 /// Registers an instruction reads and writes, one per dword, or `None` if
@@ -2239,6 +2243,7 @@ fn effects(
     name: &'static str,
     lanes: u8,
     vgprs: u16,
+    written_vgprs_as_reads: bool,
 ) -> Result<Option<Effects>, ShaderError> {
     if DROPPED.contains(&name) {
         return Ok(None);
@@ -2247,10 +2252,23 @@ fn effects(
         offset: inst.offset,
         what: name,
     };
-    let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
-    let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
+    let allow_parked = matches!(fields, Fields::Sop { .. });
+    let mut seen: RegSet = [0; REGS.div_ceil(64)];
+    let mut push_read = |reg: Reg| {
+        if !contains(&seen, reg) {
+            insert(&mut seen, reg);
+            r.push((reg, NONE));
+        }
+    };
+    let push_mask = |code: u8, push: &mut dyn FnMut(Reg)| {
+        for i in 0..lanes {
+            push(Reg::S(code + i));
+        }
+    };
+    let regs = |op: &Operand, push: &mut dyn FnMut(Reg)| {
+        add_regs(op, lanes, allow_parked, push).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2260,7 +2278,7 @@ fn effects(
         Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
     );
     match fields {
-        Fields::Sop { dst, src, .. } => {
+        Fields::Sop { dst, src, imm } => {
             if name.starts_with("s_movrel")
                 || name.starts_with("s_subvector_loop")
                 || matches!(name, "s_call_b64" | "s_rfe_b64")
@@ -2268,37 +2286,48 @@ fn effects(
                 return Err(unsupported());
             }
             for s in src {
-                regs(s, &mut r)?;
+                regs(s, &mut push_read)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut |reg| w.push((reg, NONE)))?;
                 // These change (or may keep) the destination's old value.
                 if name.starts_with("s_bitset")
                     || name.starts_with("s_cmov")
                     || matches!(name, "s_addk_i32" | "s_mulk_i32")
                 {
-                    regs(d, &mut r)?;
+                    regs(d, &mut push_read)?;
                 }
             }
             if matches!(name, "s_addc_u32" | "s_subb_u32" | "s_cmovk_i32")
                 || name.starts_with("s_cselect_")
                 || name.starts_with("s_cmov_")
             {
-                r.push(Reg::Scc);
+                push_read(Reg::Scc);
             }
             if name.contains("saveexec") || name.contains("wrexec") {
-                r.extend(mask(EXEC));
-                w.extend(mask(EXEC));
+                push_mask(EXEC, &mut push_read);
+                push_mask(EXEC, &mut |reg| w.push((reg, NONE)));
             }
             if writes_scc(inst.encoding, name) {
-                w.push(Reg::Scc);
+                w.push((Reg::Scc, NONE));
+            }
+            match name {
+                "s_setreg_imm32_b32" | "s_setreg_b32"
+                    if imm.and_then(gfx10::mode_bits).is_some_and(|bits| bits.contains(&gfx10::MODE_IEEE)) =>
+                {
+                    w.push((Reg::ModeIeee, NONE));
+                }
+                "s_getreg_b32" if imm.and_then(gfx10::mode_bits) == Some(gfx10::MODE_IEEE..gfx10::MODE_IEEE + 1) => {
+                    push_read(Reg::ModeIeee);
+                }
+                _ => {}
             }
         }
         Fields::Sopp { .. } => match name {
-            "s_cbranch_scc0" | "s_cbranch_scc1" => r.push(Reg::Scc),
-            "s_cbranch_vccz" | "s_cbranch_vccnz" => r.extend(mask(VCC)),
-            "s_cbranch_execz" | "s_cbranch_execnz" => r.extend(mask(EXEC)),
-            "s_sendmsg" | "s_sendmsghalt" => r.push(Reg::S(M0)),
+            "s_cbranch_scc0" | "s_cbranch_scc1" => push_read(Reg::Scc),
+            "s_cbranch_vccz" | "s_cbranch_vccnz" => push_mask(VCC, &mut push_read),
+            "s_cbranch_execz" | "s_cbranch_execnz" => push_mask(EXEC, &mut push_read),
+            "s_sendmsg" | "s_sendmsghalt" => push_read(Reg::S(M0)),
             "s_endpgm"
             | "s_endpgm_saved"
             | "s_endpgm_ordered_ps_done"
@@ -2318,21 +2347,18 @@ fn effects(
             ..
         } => match name {
             "s_memtime" | "s_memrealtime" | "s_get_waveid_in_workgroup" => {
-                regs(data.as_ref().ok_or_else(unsupported)?, &mut w)?;
+                regs(data.as_ref().ok_or_else(unsupported)?, &mut |reg| w.push((reg, NONE)))?;
             }
             "s_gl1_inv" | "s_dcache_inv" | "s_dcache_wb" => {}
             _ if name.contains("_load_") || name.contains("_store_") => {
-                regs(base, &mut r)?;
-                regs(soffset, &mut r)?;
+                regs(base, &mut push_read)?;
+                regs(soffset, &mut push_read)?;
                 let data = data.as_ref().ok_or_else(unsupported)?;
-                regs(
-                    data,
-                    if name.contains("_load_") {
-                        &mut w
-                    } else {
-                        &mut r
-                    },
-                )?;
+                if name.contains("_load_") {
+                    regs(data, &mut |reg| w.push((reg, NONE)))?;
+                } else {
+                    regs(data, &mut push_read)?;
+                }
             }
             _ => return Err(unsupported()),
         },
@@ -2344,9 +2370,11 @@ fn effects(
                 _ => (false, false),
             };
             // v[reg + M0] for any M0 that stays inside the program's VGPRs.
-            let indexed = |op: &Operand, out: &mut Vec<Reg>| match *op {
+            let indexed = |op: &Operand, push: &mut dyn FnMut(Reg)| match *op {
                 Operand::Vector { reg, .. } if u16::from(reg) < vgprs => {
-                    out.extend((u16::from(reg)..vgprs).map(|r| Reg::V(r as u8)));
+                    for r in u16::from(reg)..vgprs {
+                        push(Reg::V(r as u8));
+                    }
                     Ok(())
                 }
                 _ => Err(ShaderError::Isa {
@@ -2356,48 +2384,48 @@ fn effects(
             };
             for (i, s) in v.src.iter().enumerate() {
                 if i == 0 && src_indexed {
-                    indexed(s, &mut r)?;
+                    indexed(s, &mut push_read)?;
                 } else {
-                    regs(s, &mut r)?;
+                    regs(s, &mut push_read)?;
                 }
             }
             // GFX10 compares into EXEC write nothing else.
             if name.starts_with("v_cmpx") {
-                w.extend(mask(EXEC));
+                push_mask(EXEC, &mut |reg| w.push((reg, NONE)));
             } else if let Some(d) = &v.dst {
                 if dst_indexed {
-                    indexed(d, &mut w)?;
+                    indexed(d, &mut |reg| w.push((reg, NONE)))?;
                 } else {
-                    regs(d, &mut w)?;
+                    regs(d, &mut |reg| w.push((reg, NONE)))?;
                 }
             }
             if let Some(c) = &v.carry {
-                regs(c, &mut w)?;
+                regs(c, &mut |reg| w.push((reg, NONE)))?;
             }
             match name {
                 "v_swap_b32" => {
-                    regs(&v.src[0], &mut w)?;
+                    regs(&v.src[0], &mut |reg| w.push((reg, NONE)))?;
                     if let Some(d) = &v.dst {
-                        regs(d, &mut r)?;
+                        regs(d, &mut push_read)?;
                     }
                 }
                 "v_swaprel_b32" => {
-                    indexed(&v.src[0], &mut w)?;
+                    indexed(&v.src[0], &mut |reg| w.push((reg, NONE)))?;
                     if let Some(d) = &v.dst {
-                        indexed(d, &mut r)?;
+                        indexed(d, &mut push_read)?;
                     }
                 }
-                "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
+                "v_div_fmas_f32" | "v_div_fmas_f64" => push_mask(VCC, &mut push_read),
                 _ => {}
             }
             if name.starts_with("v_interp_") || src_indexed || dst_indexed {
-                r.push(Reg::S(M0));
+                push_read(Reg::S(M0));
             }
         }
         Fields::Vintrp { dst, src, .. } => {
-            regs(src, &mut r)?;
-            r.push(Reg::S(M0));
-            regs(dst, &mut w)?;
+            regs(src, &mut push_read)?;
+            push_read(Reg::S(M0));
+            regs(dst, &mut |reg| w.push((reg, NONE)))?;
         }
         Fields::Ds {
             dst,
@@ -2407,17 +2435,17 @@ fn effects(
             ..
         } => {
             for o in addr.iter().chain(data) {
-                regs(o, &mut r)?;
+                regs(o, &mut push_read)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut |reg| w.push((reg, NONE)))?;
             }
             if *gds
                 || name.starts_with("ds_gws")
                 || name.contains("addtid")
                 || matches!(name, "ds_ordered_count" | "ds_append" | "ds_consume")
             {
-                r.push(Reg::S(M0));
+                push_read(Reg::S(M0));
             }
         }
         Fields::Buffer {
@@ -2432,24 +2460,24 @@ fn effects(
             ..
         } => {
             if *offen || *idxen {
-                regs(addr, &mut r)?;
+                regs(addr, &mut push_read)?;
             }
-            regs(rsrc, &mut r)?;
-            regs(soffset, &mut r)?;
+            regs(rsrc, &mut push_read)?;
+            regs(soffset, &mut push_read)?;
             if *lds {
-                r.push(Reg::S(M0));
+                push_read(Reg::S(M0));
             }
             if let Some(d) = data {
                 if name.contains("_load_") {
                     if !lds {
-                        regs(d, &mut w)?;
+                        regs(d, &mut |reg| w.push((reg, NONE)))?;
                     }
                 } else if name.contains("_store_") {
-                    regs(d, &mut r)?;
+                    regs(d, &mut push_read)?;
                 } else if name.contains("_atomic_") {
-                    regs(d, &mut r)?;
+                    regs(d, &mut push_read)?;
                     if cache.glc {
-                        regs(&atomic_result(d, name), &mut w)?;
+                        regs(&atomic_result(d, name), &mut |reg| w.push((reg, NONE)))?;
                     }
                 } else {
                     return Err(unsupported());
@@ -2465,17 +2493,17 @@ fn effects(
             ..
         } => {
             for a in addr.iter().chain([rsrc]).chain(sampler) {
-                regs(a, &mut r)?;
+                regs(a, &mut push_read)?;
             }
             if name.contains("_store") {
-                regs(data, &mut r)?;
+                regs(data, &mut push_read)?;
             } else if name.contains("_atomic_") {
-                regs(data, &mut r)?;
+                regs(data, &mut push_read)?;
                 if cache.glc {
-                    regs(&atomic_result(data, name), &mut w)?;
+                    regs(&atomic_result(data, name), &mut |reg| w.push((reg, NONE)))?;
                 }
             } else {
-                regs(data, &mut w)?;
+                regs(data, &mut |reg| w.push((reg, NONE)))?;
             }
         }
         Fields::Flat {
@@ -2486,27 +2514,28 @@ fn effects(
             ..
         } => {
             for o in [addr, data, saddr].into_iter().flatten() {
-                regs(o, &mut r)?;
+                regs(o, &mut push_read)?;
             }
             if let Some(d) = dst {
-                regs(d, &mut w)?;
+                regs(d, &mut |reg| w.push((reg, NONE)))?;
             }
         }
         Fields::Exp { src, .. } => {
             for s in src.iter().flatten() {
-                regs(s, &mut r)?;
+                regs(s, &mut push_read)?;
             }
         }
     }
     if vector {
-        r.extend(mask(EXEC));
+        push_mask(EXEC, &mut push_read);
     }
-    let mut seen = Vec::with_capacity(r.len());
-    r.retain(|reg| {
-        let new = !seen.contains(reg);
-        seen.push(*reg);
-        new
-    });
+    if written_vgprs_as_reads {
+        for &(reg, _) in &w {
+            if matches!(reg, Reg::V(_)) {
+                push_read(reg);
+            }
+        }
+    }
     Ok(Some((r, w)))
 }
 
@@ -2570,30 +2599,49 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, push: &mut dyn FnMut(Reg)) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if allow_parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }
-            out.extend((u16::from(code)..end).map(|c| Reg::S(c as u8)));
+            for c in u16::from(code)..end {
+                push(Reg::S(c as u8));
+            }
         }
         Operand::Vector { reg, dwords } => {
             if u16::from(reg) + u16::from(dwords) > 256 {
                 return Err(());
             }
-            out.extend((0..dwords).map(|i| Reg::V(reg + i)));
+            for i in 0..dwords {
+                push(Reg::V(reg + i));
+            }
         }
-        Operand::Const(251) => out.extend((0..lanes).map(|i| Reg::S(VCC + i))),
-        Operand::Const(252) => out.extend((0..lanes).map(|i| Reg::S(EXEC + i))),
-        Operand::Const(253) => out.push(Reg::Scc),
-        Operand::Const(254) => out.push(Reg::S(M0)),
+        Operand::Const(251) => {
+            for i in 0..lanes {
+                push(Reg::S(VCC + i));
+            }
+        }
+        Operand::Const(252) => {
+            for i in 0..lanes {
+                push(Reg::S(EXEC + i));
+            }
+        }
+        Operand::Const(253) => push(Reg::Scc),
+        Operand::Const(254) => push(Reg::S(M0)),
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
