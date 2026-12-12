@@ -5,8 +5,11 @@
 //! host allow-list or `larp-hle`, matching `load_title_dlls` / `WithTitleDlls`)
 //! and exports the requested symbol. `funcs` is a distinct-symbol count per DLL
 //! while `hle + host + title + missing` counts each distinct `dll!symbol` once
-//! across all images.
+//! across all images. A `dll!symbol` that one image resolves from its own
+//! directory and another cannot resolve counts as `missing`, whatever the scan
+//! order.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,8 @@ use larp_pe::{ImageInfo, ImportModule, ImportSymbol};
 
 #[derive(Default)]
 struct DllStats {
-    functions: BTreeSet<String>,
+    /// Each distinct function and the class it is counted under.
+    functions: BTreeMap<String, Option<Provenance>>,
     hle: usize,
     host: usize,
     title: usize,
@@ -65,13 +69,6 @@ impl DllExports {
 
 type TitleExportIndex = BTreeMap<(PathBuf, String), DllExports>;
 
-/// Matches the loader's `wanted` filter (`apps/larp/src/run.rs::title_dll`):
-/// DLLs provided by the host allow-list or the HLE registry are never mapped
-/// from the title directory.
-fn is_title_dll(host: &HostPolicy, dll: &str) -> bool {
-    !host.allows(dll) && !larp_hle::registry().iter().any(|m| m.serves(dll))
-}
-
 /// Indexes exports if `path` is a wanted title DLL, then drops every field of
 /// `info` other than `imports` and `delay_imports`.
 fn record_image(
@@ -84,7 +81,7 @@ fn record_image(
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         && name.ends_with(".dll")
-        && is_title_dll(host, &name)
+        && crate::run::title_dll(host, &name)
     {
         let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
         title_exports.insert((dir, name), DllExports::from_info(&info));
@@ -128,13 +125,26 @@ fn count_image(
                     .or_default()
                     .insert(image.path.clone());
             }
-            // Count each dll!function once across all images.
-            if stats.functions.insert(e.symbol.to_string()) {
-                match class {
-                    Some(Provenance::Hle) => stats.hle += 1,
-                    Some(Provenance::Host) => stats.host += 1,
-                    Some(Provenance::Title) => stats.title += 1,
-                    None => stats.missing += 1,
+            // Count each dll!function once across all images. Only `title`
+            // depends on the importing image's directory, so an image that
+            // cannot resolve a function another image got from its own
+            // directory moves it from `title` to `missing`.
+            match stats.functions.entry(e.symbol.to_string()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(class);
+                    match class {
+                        Some(Provenance::Hle) => stats.hle += 1,
+                        Some(Provenance::Host) => stats.host += 1,
+                        Some(Provenance::Title) => stats.title += 1,
+                        None => stats.missing += 1,
+                    }
+                }
+                Entry::Occupied(mut slot) => {
+                    if class.is_none() && *slot.get() == Some(Provenance::Title) {
+                        slot.insert(None);
+                        stats.title -= 1;
+                        stats.missing += 1;
+                    }
                 }
             }
         }
@@ -154,7 +164,7 @@ fn classify_import(
         return Some(class);
     }
     let dll_lower = dll.to_ascii_lowercase();
-    if !is_title_dll(&resolver.host, &dll_lower) {
+    if !crate::run::title_dll(&resolver.host, &dll_lower) {
         return None;
     }
     title_exports
@@ -600,6 +610,50 @@ mod tests {
         for img in &retained {
             assert_eq!(img.imports.len(), 1);
             assert!(img.delay_imports.is_empty());
+        }
+    }
+
+    /// Two title folders import the same function, and only `a/` ships the
+    /// DLL that exports it. `b/t.exe` cannot resolve it, so it counts as
+    /// missing, and the totals are the same in either scan order.
+    #[test]
+    fn a_function_one_folder_lacks_is_missing_in_either_order() {
+        let resolver = HleResolver::new(HostPolicy::none());
+        let images = || {
+            vec![
+                (
+                    PathBuf::from("a/gamecore.dll"),
+                    empty_image(Vec::new(), Vec::new(), export_names(&["InitGame"])),
+                ),
+                (
+                    PathBuf::from("a/t.exe"),
+                    imports(vec![module("gamecore.dll", &["InitGame"])]),
+                ),
+                (
+                    PathBuf::from("b/t.exe"),
+                    imports(vec![module("gamecore.dll", &["InitGame"])]),
+                ),
+            ]
+        };
+        for reversed in [false, true] {
+            let mut order = images();
+            if reversed {
+                order.reverse();
+            }
+            let (_, dlls, missing) = run_synthetic(&resolver, order);
+            let stats = dlls.get("gamecore.dll").expect("gamecore row");
+            assert_eq!(
+                (stats.title, stats.missing),
+                (0, 1),
+                "reversed: {reversed}"
+            );
+            let key = ("gamecore.dll".to_string(), "InitGame".to_string());
+            assert_eq!(missing.len(), 1, "reversed: {reversed}");
+            assert_eq!(
+                missing[&key],
+                BTreeSet::from([PathBuf::from("b/t.exe")]),
+                "reversed: {reversed}"
+            );
         }
     }
 }
